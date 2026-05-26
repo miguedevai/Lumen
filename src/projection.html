@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<title>Lumen - Proyección</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #000; overflow: hidden; width: 100vw; height: 100vh; }
+  canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+  #c  { z-index: 1; }
+  #cn { z-index: 2; opacity: 0; }
+
+  /* ── Barra de título (solo visible en modo virtual) ── */
+  #titleBar {
+    position: absolute; top: 0; left: 0; right: 0; height: 28px;
+    background: rgba(10,10,20,0.85); backdrop-filter: blur(6px);
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 8px; z-index: 10;
+    -webkit-app-region: drag;
+    user-select: none;
+    border-bottom: 1px solid rgba(255,255,255,0.08);
+    transition: opacity 0.2s;
+  }
+  #titleBar.hidden { display: none; }
+  #titleBar span { font-size: 11px; color: rgba(255,255,255,0.55); font-family: 'Segoe UI', system-ui, sans-serif; }
+  #titleBarBtns { display: flex; gap: 6px; -webkit-app-region: no-drag; }
+  #titleBarBtns button {
+    width: 18px; height: 18px; border-radius: 50%; border: none;
+    cursor: pointer; font-size: 9px; display: flex; align-items: center; justify-content: center;
+    background: rgba(255,255,255,0.12); color: rgba(255,255,255,0.6);
+    transition: background 0.15s;
+  }
+  #titleBarBtns button:hover { background: rgba(255,255,255,0.25); }
+  #btnMin { } #btnClose { }
+
+  body.virtual canvas { top: 28px; height: calc(100% - 28px); }
+</style>
+</head>
+<body class="virtual">
+<div id="titleBar">
+  <span>🖥️ PANTALLA VIRTUAL</span>
+  <div id="titleBarBtns">
+    <button id="btnMin"   title="Minimizar">−</button>
+    <button id="btnClose" title="Cerrar">✕</button>
+  </div>
+</div>
+
+<canvas id="c"></canvas>
+<canvas id="cn"></canvas>
+
+<script src="renderer.js"></script>
+<script>
+const { ipcRenderer } = require('electron');
+
+// ─── ESTADO ───────────────────────────────────────────────────────────────
+let pendingResize = false;
+let resizeDebounceTimer = null;
+const RESIZE_DEBOUNCE_MS = 150;
+
+let proj = {
+  text: '', ref: '', isBlack: false, isLogo: false, hideLyrics: false,
+  settings: {
+    fontSize: 48, fontFamily: 'Segoe UI, system-ui, sans-serif',
+    textColor: '#ffffff', align: 'center', valign: 'middle',
+    shadow: true, shadowOpacity: 0.95, lineHeight: 1.5, transitionSpeed: 400
+  },
+  bg: { key: 'aurora', type: 'anim', color: undefined, filePath: undefined },
+  logoBg: null, setlistMedia: null, bibleVersion: null
+};
+
+// ─── ENGINE ───────────────────────────────────────────────────────────────
+let engine = null;
+let mediaManager = null;
+
+function getCanvases() {
+  return { c: document.getElementById('c'), cn: document.getElementById('cn') };
+}
+
+function initEngine() {
+  const { c, cn } = getCanvases();
+
+  mediaManager = Renderer.createMediaManager();
+  engine = Renderer.createProjectionEngine(c, cn, { 
+    outputMode: true,
+    mediaManager: mediaManager
+  });
+
+  resizeCanvases();
+  window.addEventListener('resize', () => {
+    if (resizeDebounceTimer) clearTimeout(resizeDebounceTimer);
+    resizeDebounceTimer = setTimeout(() => {
+      resizeDebounceTimer = null;
+      if (engine && engine.isBusy()) { pendingResize = true; return; }
+      resizeCanvases();
+      if (engine) engine.renderTo(proj);
+    }, RESIZE_DEBOUNCE_MS);
+  });
+  if (engine) engine.renderTo(proj);
+
+  const ANIM_KEYS = new Set(['aurora', 'water', 'galaxy']);
+  engine.loop(
+    () => {
+      if (!proj.bg) return false;
+      if (proj.bg.type === 'video') return true;
+      if (proj.bg.type === 'anim' && ANIM_KEYS.has(proj.bg.key)) return true;
+      if (proj.setlistMedia && proj.setlistMedia.type === 'video') return true;
+      return false;
+    },
+    () => proj
+  );
+}
+
+function resizeCanvases() {
+  if (engine && engine.isBusy()) { pendingResize = true; return; }
+  pendingResize = false;
+
+  const { c, cn } = getCanvases();
+  const dpr = Math.min(window.devicePixelRatio, 2);
+  const w = window.innerWidth;
+  const isVirtual = document.body.classList.contains('virtual');
+  const barH = isVirtual ? 28 : 0;
+  const h = window.innerHeight - barH;
+
+  [c, cn].forEach(cv => {
+    const ctx = cv.getContext('2d');
+    const oldWidth = cv.width;
+    const oldHeight = cv.height;
+    const newWidth = w * dpr;
+    const newHeight = h * dpr;
+
+    if (oldWidth !== newWidth || oldHeight !== newHeight) {
+      cv.width  = newWidth; 
+      cv.height = newHeight;
+    }
+
+    cv.style.width  = w + 'px'; 
+    cv.style.height = h + 'px';
+    cv.dataset.logicalWidth  = String(w);
+    cv.dataset.logicalHeight = String(h);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  });
+}
+
+// ─── APLICAR ESTADO (con transiciones unificadas y sin bloqueos) ─────────
+let prevProj = null;
+
+function applyState(data) {
+  if (!data || !engine) return;
+  const newProj = Renderer.deserializeProjectionState(data);
+
+  // ─── GESTIÓN DE VIDEO DE SETLIST ───────────────────────────────────────
+  // Detectar si estamos transicionando DESDE un video de setlist HACIA fondo
+  const hadSetlistMediaPath = prevProj && prevProj.setlistMedia && prevProj.setlistMedia.type === 'video' && prevProj.setlistMedia.filePath ? prevProj.setlistMedia.filePath : null;
+  const hasSetlistMediaNow = newProj.setlistMedia && newProj.setlistMedia.type === 'video' && newProj.setlistMedia.filePath;
+  const isTransitioningFromVideo = !!hadSetlistMediaPath && !hasSetlistMediaNow && !newProj.isBlack && !newProj.isLogo;
+
+  // Si estamos saliendo de un video de setlist, detener el video INMEDIATAMENTE
+  // para que el audio se corte y la transición sea limpia
+  if (isTransitioningFromVideo && mediaManager && hadSetlistMediaPath) {
+    // Pausar primero para evitar glitch de audio
+    const entry = mediaManager._getEntry && mediaManager._getEntry(hadSetlistMediaPath);
+    if (entry && entry.el) {
+      entry.el.pause();
+    }
+  }
+
+  // Solo detener TODOS los videos inmediatamente si es negro o logo
+  if (newProj.isBlack || newProj.isLogo) {
+    if (mediaManager) mediaManager.stopAllVideos();
+  }
+  prevProj = newProj;
+  // ────────────────────────────────────────────────────────────────────────
+
+  const transitionType     = data._transitionType     || 'full';
+  const textTransitionType = data._textTransitionType || 'fade';
+  const duration           = newProj.settings.transitionSpeed || 400;
+
+  // Precarga temprana de videos
+  if (newProj.bg && newProj.bg.type === 'video' && newProj.bg.filePath && mediaManager) {
+    mediaManager.preloadVideo(newProj.bg.filePath, { loop: true });
+  }
+  if (newProj.isLogo && newProj.logoBg && newProj.logoBg.type === 'video' && newProj.logoBg.filePath && mediaManager) {
+    mediaManager.preloadVideo(newProj.logoBg.filePath, { loop: true });
+  }
+  if (newProj.setlistMedia && newProj.setlistMedia.type === 'video' && newProj.setlistMedia.filePath && mediaManager) {
+    mediaManager.getVideo(newProj.setlistMedia.filePath, { loop: true, muted: true });
+    if (newProj.setlistMedia.currentTime !== undefined) {
+      const trySync = (attempts) => {
+        const synced = mediaManager.syncVideo(
+          newProj.setlistMedia.filePath,
+          newProj.setlistMedia.currentTime,
+          newProj.setlistMedia.paused !== undefined ? newProj.setlistMedia.paused : false,
+          true
+        );
+        if (!synced && attempts > 0) setTimeout(() => trySync(attempts - 1), 200);
+      };
+      trySync(5);
+    }
+  }
+
+  proj = newProj;
+
+  if (newProj.setlistMedia && newProj.setlistMedia.type === 'image' && mediaManager) {
+    mediaManager.setOnSetlistImageReady(() => { if (engine && proj.setlistMedia) engine.renderTo(proj); });
+  }
+  if (newProj.setlistMedia && newProj.setlistMedia.type === 'video' && mediaManager) {
+    mediaManager.setOnSetlistVideoReady(() => { if (engine && proj.setlistMedia) engine.renderTo(proj); });
+  }
+
+  const onTransitionComplete = () => {
+    if (pendingResize) {
+      pendingResize = false;
+      resizeCanvases();
+      if (engine) engine.renderTo(proj);
+    }
+    // ─── LIMPIEZA POST-TRANSICIÓN DE VIDEO DE SETLIST ────────────────────
+    // Si transicionamos desde un video de setlist, detenerlo definitivamente
+    if (isTransitioningFromVideo && mediaManager && hadSetlistMediaPath) {
+      mediaManager.stopVideo(hadSetlistMediaPath);
+    }
+  };
+
+  // Siempre ejecuta la transición; el motor se encarga de cancelar la anterior
+  switch (transitionType) {
+    case 'text':
+      engine.crossfadeTextTo(proj, duration, onTransitionComplete, textTransitionType);
+      break;
+    case 'bg':
+      engine.crossfadeBgTo(proj, duration, onTransitionComplete);
+      break;
+    case 'none':
+      engine.renderTo(proj);
+      onTransitionComplete();
+      break;
+    default:
+      engine.crossfadeTo(proj, duration, onTransitionComplete);
+  }
+}
+
+// ─── MODO: VIRTUAL ↔ FULLSCREEN ───────────────────────────────────────────
+ipcRenderer.on('set-projection-mode', (event, mode) => {
+  const titleBar = document.getElementById('titleBar');
+  if (mode === 'fullscreen') {
+    document.body.classList.remove('virtual');
+    titleBar.classList.add('hidden');
+  } else {
+    document.body.classList.add('virtual');
+    titleBar.classList.remove('hidden');
+  }
+  resizeCanvases();
+  if (engine) engine.renderTo(proj);
+});
+
+// ─── IPC PRINCIPAL ────────────────────────────────────────────────────────
+ipcRenderer.on('project',      (event, data) => applyState(data));
+ipcRenderer.on('update-slide', (event, data) => applyState(data));
+
+// ─── SINCRONIZACIÓN DE VIDEO ──────────────────────────────────────────────
+ipcRenderer.on('video-sync', (event, data) => {
+  if (!data || !data.filePath || !mediaManager) return;
+  const normalizedPath = data.filePath.replace(/\\/g, '/');
+  const applied = mediaManager.syncVideo(normalizedPath, data.currentTime, data.paused, data.forceSeek);
+  if (!applied) {
+    let attempts = 0;
+    const retry = () => {
+      attempts++;
+      if (mediaManager.syncVideo(normalizedPath, data.currentTime, data.paused, data.forceSeek)) return;
+      if (attempts < 3) setTimeout(retry, 250);
+    };
+    setTimeout(retry, 300);
+  }
+});
+
+// ─── BOTONES DE LA BARRA ──────────────────────────────────────────────────
+document.getElementById('btnMin').addEventListener('click', () => {
+  require('electron').ipcRenderer.send('projection-minimize');
+});
+document.getElementById('btnClose').addEventListener('click', () => {
+  require('electron').ipcRenderer.send('close-projection');
+});
+
+// ─── INIT ──────────────────────────────────────────────────────────────────
+initEngine();
+</script>
+</body>
+</html>
